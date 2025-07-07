@@ -1,7 +1,6 @@
 #include <WiFi.h>
 #include <WebServer.h>
-#include <SPI.h>
-#include <SD.h>
+#include <LittleFS.h>
 #include <Wire.h>
 #include <RTClib.h>
 #include <Adafruit_BMP085.h>
@@ -10,16 +9,13 @@
 // Pin Definitions
 #define RXD2 16
 #define TXD2 17
-#define SD_CS_PIN 5
 #define SERIAL_BUFFER_SIZE 100 // Reduced buffer size
 
-#define POWER_LED_PIN 4  // Power indicator LED
 #define BUZZER_PIN 27  // Buzzer for GPS alerts
 
 // Add circular buffer for pressure readings
 #define PRESSURE_HISTORY_SIZE 10
-// Add this to your pin definitions section (around line 10)
-#define POWER_LED_PIN 4  // Power indicator LED
+
 struct PressureHistory
 {
     float readings[PRESSURE_HISTORY_SIZE];
@@ -29,7 +25,7 @@ struct PressureHistory
 
 PressureHistory pressureHistory;
 
-#define FLOW_SENSOR_PIN 15
+#define FLOW_SENSOR_PIN 14
 volatile uint16_t pulseCount = 0;
 float flowRate = 0.0;
 const float calibrationFactor = 7.5; // Adjust based on sensor specs
@@ -72,16 +68,16 @@ LogMessage serialBuffer[SERIAL_BUFFER_SIZE];
 int serialBufferIndex = 0;
 int totalMessages = 0;
 
-// Update Config structure to use percentage threshold
+// Update Config structure to use integer device name
 struct Config
 {
     char ssid[32] = "Aspol Tracker";
     char password[32] = "sulungresearch";
-    char deviceName[32] = "PressureTracker";
-    char currentSensor[10] = "BMP";  // Default to BMP
-    float pressureThreshold = 0.2;   // Default 0.2%
-    float flowThreshold = 20.0;      // Default 20%
-    uint32_t trackLogInterval = 300; // Add this line
+    int deviceName = 1;                  // Changed to integer with default value 1
+    char currentSensor[10] = "BMP";      // Default to BMP
+    float pressureThreshold = 0.2;       // Default 0.2%
+    float flowThreshold = 20.0;          // Default 20%
+    uint32_t trackLogInterval = 300;     // Track log interval
 };
 
 void IRAM_ATTR pulseCounter()
@@ -90,9 +86,18 @@ void IRAM_ATTR pulseCounter()
 }
 
 Config currentConfig;
-bool sdCardAvailable = false;
+bool littleFSInitialized = false;
 bool rtcInitialized = false;
 bool bmpInitialized = false;
+
+// Function to generate filenames based on device name
+String getFlowLogFilename() {
+    return "/flow_log_" + String(currentConfig.deviceName) + ".csv";
+}
+
+String getTrackLogFilename() {
+    return "/gps_track_" + String(currentConfig.deviceName) + ".csv";
+}
 
 // Function to add new pressure reading to history
 void addPressureReading(float pressure)
@@ -178,37 +183,37 @@ void initBMP()
     }
 }
 
-void initSDCard()
+void initLittleFS()
 {
-    if (!SD.begin(SD_CS_PIN))
+    if (!LittleFS.begin(true))
     {
-        serialPrintln("SD Card Mount Failed");
-        sdCardAvailable = false;
+        serialPrintln("LittleFS Mount Failed");
+        littleFSInitialized = false;
         return;
     }
 
-    sdCardAvailable = true;
+    littleFSInitialized = true;
 
     // Create config file if it doesn't exist
-    if (!SD.exists("/config.txt"))
+    if (!LittleFS.exists("/config.txt"))
     {
         serialPrintln("Creating new config file");
         saveConfig(); // Save default configuration
     }
 
     loadConfig();
-    serialPrintln("SD Card initialized successfully");
+    serialPrintln("LittleFS initialized successfully");
 }
 
 void loadConfig()
 {
-    if (!SD.exists("/config.txt"))
+    if (!LittleFS.exists("/config.txt"))
     {
         serialPrintln("No config file found, using defaults");
         return;
     }
 
-    File configFile = SD.open("/config.txt", FILE_READ);
+    File configFile = LittleFS.open("/config.txt", "r");
     if (!configFile)
     {
         serialPrintln("Failed to open config file");
@@ -218,10 +223,11 @@ void loadConfig()
     // Read values with proper error checking
     String ssid = configFile.readStringUntil('\n');
     String password = configFile.readStringUntil('\n');
-    String deviceName = configFile.readStringUntil('\n');
+    int deviceName = configFile.parseInt();              // Read as integer
     String currentSensor = configFile.readStringUntil('\n');
     float pressureThreshold = configFile.parseFloat();
     float flowThreshold = configFile.parseFloat();
+    uint32_t trackLogInterval = configFile.parseInt();
 
     // Clear any remaining newline characters
     while (configFile.available())
@@ -230,29 +236,30 @@ void loadConfig()
     // Apply loaded values
     ssid.trim();
     password.trim();
-    deviceName.trim();
     currentSensor.trim();
 
     ssid.toCharArray(currentConfig.ssid, sizeof(currentConfig.ssid));
     password.toCharArray(currentConfig.password, sizeof(currentConfig.password));
-    deviceName.toCharArray(currentConfig.deviceName, sizeof(currentConfig.deviceName));
+    if (deviceName > 0) currentConfig.deviceName = deviceName;  // Validate positive integer
     currentSensor.toCharArray(currentConfig.currentSensor, sizeof(currentConfig.currentSensor));
-    currentConfig.trackLogInterval = configFile.parseInt();
 
-    if (currentConfig.trackLogInterval == 0)
+    if (trackLogInterval == 0)
         currentConfig.trackLogInterval = 300;
+    else
+        currentConfig.trackLogInterval = trackLogInterval;
+        
     if (pressureThreshold > 0)
         currentConfig.pressureThreshold = pressureThreshold;
     if (flowThreshold > 0)
         currentConfig.flowThreshold = flowThreshold;
 
     configFile.close();
-    serialPrintln("Configuration loaded from SD card");
+    serialPrintln("Configuration loaded from LittleFS");
 }
 
 void saveConfig()
 {
-    File configFile = SD.open("/config.txt", FILE_WRITE);
+    File configFile = LittleFS.open("/config.txt", "w");
     if (!configFile)
     {
         serialPrintln("Failed to open config file for writing");
@@ -261,14 +268,14 @@ void saveConfig()
 
     configFile.println(currentConfig.ssid);
     configFile.println(currentConfig.password);
-    configFile.println(currentConfig.deviceName);
+    configFile.println(currentConfig.deviceName);       // Save as integer
     configFile.println(currentConfig.currentSensor);
     configFile.println(currentConfig.pressureThreshold);
     configFile.println(currentConfig.flowThreshold);
     configFile.println(currentConfig.trackLogInterval);
 
     configFile.close();
-    serialPrintln("Configuration saved to SD card");
+    serialPrintln("Configuration saved to LittleFS");
 }
 
 void setupWiFi()
@@ -282,12 +289,13 @@ void setupWiFi()
 
 void logGPSTrackData()
 {
-    if (!sdCardAvailable || !gps.location.isValid())
+    if (!littleFSInitialized || !gps.location.isValid())
         return;
 
     DateTime now = rtc.now();
-    bool newFile = !SD.exists("/gps_track.csv");
-    File file = SD.open("/gps_track.csv", FILE_APPEND);
+    String trackFilename = getTrackLogFilename();
+    bool newFile = !LittleFS.exists(trackFilename);
+    File file = LittleFS.open(trackFilename, "a");
     if (file) {
         if (newFile) {
             file.println("Date,Time,Latitude,Longitude,Satellites");
@@ -322,16 +330,17 @@ void handleSerial()
 
 String getFileList()
 {
-    if (!sdCardAvailable)
-        return "<p>SD Card not available</p>";
+    if (!littleFSInitialized)
+        return "<p>LittleFS not available</p>";
 
     String html;
     html.reserve(1024); // Pre-allocate space
-    html = "<h2>SD Card Files</h2><table>";
+    html = "<h2>LittleFS Files</h2><table>";
     html += "<tr><th>File Name</th><th>Size</th><th>Actions</th></tr>";
 
-    File root = SD.open("/");
-    while (File file = root.openNextFile())
+    File root = LittleFS.open("/");
+    File file = root.openNextFile();
+    while (file)
     {
         String fileName = String(file.name());
         html += "<tr><td>" + fileName + "</td>";
@@ -341,8 +350,8 @@ String getFileList()
         html += "<a href='/delete?file=" + fileName + "' onclick='return confirm(\"Delete " + fileName + "?\")'>Delete</a>";
         html += "</td></tr>";
         file.close();
+        file = root.openNextFile();
     }
-    root.close();
 
     html += "</table>";
     return html;
@@ -351,13 +360,13 @@ String getFileList()
 void handleDownload()
 {
     String fileName = server.arg("file");
-    if (!SD.exists("/" + fileName))
+    if (!LittleFS.exists("/" + fileName))
     {
         server.send(404, "text/plain", "File not found");
         return;
     }
 
-    File file = SD.open("/" + fileName, FILE_READ);
+    File file = LittleFS.open("/" + fileName, "r");
     if (!file)
     {
         server.send(500, "text/plain", "Failed to open file");
@@ -381,7 +390,7 @@ void handleDownload()
 void handleDelete()
 {
     String fileName = server.arg("file");
-    if (SD.remove("/" + fileName))
+    if (LittleFS.remove("/" + fileName))
     {
         server.sendHeader("Location", "/");
         server.send(303);
@@ -410,10 +419,14 @@ void handleConfig()
             strncpy(currentConfig.password, server.arg("password").c_str(),
                     sizeof(currentConfig.password));
         }
-        strncpy(currentConfig.deviceName, server.arg("deviceName").c_str(),
-                sizeof(currentConfig.deviceName));
+        
+        // Handle device name as integer
+        int newDeviceName = server.arg("deviceName").toInt();
+        if (newDeviceName > 0) {
+            currentConfig.deviceName = newDeviceName;
+        }
 
-        saveConfig(); // Save to SD card
+        saveConfig(); // Save to LittleFS
         setupWiFi();  // Restart AP with new config
 
         server.sendHeader("Location", "/");
@@ -568,7 +581,7 @@ void handleRoot()
 
     // Body Content
     html += "<body>";
-    html += "<h1>Aspol Tracker Status</h1>";
+    html += "<h1>Aspol Tracker Status (Device: " + String(currentConfig.deviceName) + ")</h1>";
 
     // Sensor Data Section
     html += "<div id='sensorData'>";
@@ -609,7 +622,7 @@ void handleRoot()
     html += "<tr><th>GPS Status</th><td>";
     if (gps.location.isValid())
     {
-        html += html += "LAT: " + String(gps.location.lat(), 6) + "| LNG:" + String(gps.location.lng(), 6) + "| SAT:" + String(gps.satellites.value());
+        html += "LAT: " + String(gps.location.lat(), 6) + "| LNG:" + String(gps.location.lng(), 6) + "| SAT:" + String(gps.satellites.value());
     }
     else
     {
@@ -633,7 +646,7 @@ void handleRoot()
     html += "<div id='serialMonitor'></div>";
     html += "</div>";
 
-    // SD Card Files Section
+    // LittleFS Files Section
     html += "<div class='status-card'>";
     html += getFileList();
     html += "</div>";
@@ -661,7 +674,7 @@ void handleRoot()
     html += "<th>Flow Threshold (%)</th><td><input type='number' step='0.1' name='flowThreshold' value='" + String(currentConfig.flowThreshold) + "'></td></tr>";
     html += "<tr><th>SSID</th><td><input type='text' name='ssid' value='" + String(currentConfig.ssid) + "'></td></tr>";
     html += "<tr><th>Password</th><td><input type='password' name='password' placeholder='Enter new password'></td></tr>";
-    html += "<tr><th>Device Name</th><td><input type='text' name='deviceName' value='" + String(currentConfig.deviceName) + "'></td></tr>";
+    html += "<tr><th>Device ID</th><td><input type='number' name='deviceName' value='" + String(currentConfig.deviceName) + "' min='1'></td></tr>";
     html += "<tr><th>Track Log Interval (sec)</th><td><input type='number' name='trackLogInterval' value='" + String(currentConfig.trackLogInterval) + "'></td></tr>";
     html += "<tr><td colspan='2'><input type='submit' value='Save Configuration'></td></tr></table>";
     html += "</form></div>";
@@ -673,13 +686,14 @@ void handleRoot()
 
 void logGPSData(float pressure)
 {
-    if (!sdCardAvailable || !gps.location.isValid())
+    if (!littleFSInitialized || !gps.location.isValid())
         return;
 
     DateTime now = rtc.now();
+    String logFilename = getFlowLogFilename();
 
-    bool newFile = !SD.exists("/flow_log.csv");
-    File logFile = SD.open("/flow_log.csv", FILE_APPEND);
+    bool newFile = !LittleFS.exists(logFilename);
+    File logFile = LittleFS.open(logFilename, "a");
     if (logFile) {
         if (newFile) {
             logFile.println("DateTime,Latitude,Longitude,Pressure");
@@ -745,17 +759,6 @@ void processGPS()
             lastBuzzerToggle = millis();
         }
     }
-
-    if (millis() > 5000 && gps.charsProcessed() < 10)
-    {
-        serialPrintln("No GPS detected");
-        // Continuous buzz for no GPS module detected (different pattern)
-        if (millis() - lastBuzzerToggle >= 500) {
-            buzzerState = !buzzerState;
-            digitalWrite(BUZZER_PIN, buzzerState);
-            lastBuzzerToggle = millis();
-        }
-    }
 }
 
 void addFlowReading(float flow)
@@ -815,10 +818,11 @@ void checkFlowAndLog()
 
 void logGPSDataFlow(float flow)
 {
-    if (!sdCardAvailable || !gps.location.isValid())
+    if (!littleFSInitialized || !gps.location.isValid())
         return;
     DateTime now = rtc.now();
-    File file = SD.open("/flow_log.csv", FILE_APPEND);
+    String logFilename = getFlowLogFilename();
+    File file = LittleFS.open(logFilename, "a");
     if (file)
     {
         file.printf("%02d/%02d/%04d,%02d:%02d:%02d,%.6f,%.6f,%.2f\n",
@@ -840,7 +844,7 @@ void setup()
 
     initRTC();
     initBMP();
-    initSDCard();
+    initLittleFS();
 
     pinMode(FLOW_SENSOR_PIN, INPUT_PULLUP);
     attachInterrupt(digitalPinToInterrupt(FLOW_SENSOR_PIN), pulseCounter, FALLING);
@@ -861,9 +865,6 @@ void setup()
     server.begin();
     serialPrintln("Web server started");
 
-    pinMode(POWER_LED_PIN, OUTPUT);
-    digitalWrite(POWER_LED_PIN, HIGH);  // Turn on power indicator
-
     pinMode(BUZZER_PIN, OUTPUT);
     digitalWrite(BUZZER_PIN, LOW);  // Initialize buzzer as off
 }
@@ -879,7 +880,16 @@ void handlePressure()
             server.send(500, "application/json", "{\"error\":\"BMP sensor not initialized\"}");
             return;
         }
-        // BMP pressure handling
+        
+        float currentPressure = bmp.readPressure() / 100.0;
+        float averagePressure = calculateAveragePressure();
+        float threshold = averagePressure * (1 + currentConfig.pressureThreshold / 100.0);
+        
+        json = "{";
+        json += "\"current\":" + String(currentPressure, 2) + ",";
+        json += "\"average\":" + String(averagePressure, 2) + ",";
+        json += "\"threshold\":" + String(threshold, 2);
+        json += "}";
     }
     else
     {
@@ -889,16 +899,27 @@ void handlePressure()
             server.send(500, "application/json", "{\"error\":\"Invalid flow reading\"}");
             return;
         }
+        
+        float averageFlow = calculateAverageFlow();
+        float threshold = averageFlow * (1.0 + (currentConfig.flowThreshold / 100.0));
+        
+        json = "{";
+        json += "\"current\":" + String(flowRate, 2) + ",";
+        json += "\"average\":" + String(averageFlow, 2) + ",";
+        json += "\"threshold\":" + String(threshold, 2);
+        json += "}";
     }
     server.send(200, "application/json", json);
 }
-// Add these handlers in your code
+
+// Updated handlers to use device-specific filenames
 void handleDownloadGPSLog() {
-    if (SD.exists("/flow_log.csv")) {
-        File file = SD.open("/flow_log.csv", FILE_READ);
+    String logFilename = getFlowLogFilename();
+    if (LittleFS.exists(logFilename)) {
+        File file = LittleFS.open(logFilename, "r");
         if (file) {
             server.sendHeader("Content-Type", "text/csv");
-            server.sendHeader("Content-Disposition", "attachment; filename=gps_log.csv");
+            server.sendHeader("Content-Disposition", "attachment; filename=gps_log_" + String(currentConfig.deviceName) + ".csv");
             server.streamFile(file, "text/csv");
             file.close();
         } else {
@@ -910,8 +931,9 @@ void handleDownloadGPSLog() {
 }
 
 void handleDeleteGPSLog() {
-    if (SD.remove("/flow_log.csv")) {
-        File file = SD.open("/flow_log.csv", FILE_WRITE);
+    String logFilename = getFlowLogFilename();
+    if (LittleFS.remove(logFilename)) {
+        File file = LittleFS.open(logFilename, "w");
         if (file) {
             file.println("DateTime,Latitude,Longitude,Pressure");
             file.close();
@@ -925,11 +947,12 @@ void handleDeleteGPSLog() {
 }
 
 void handleDownloadGPSTrack() {
-    if (SD.exists("/gps_track.csv")) {
-        File file = SD.open("/gps_track.csv", FILE_READ);
+    String trackFilename = getTrackLogFilename();
+    if (LittleFS.exists(trackFilename)) {
+        File file = LittleFS.open(trackFilename, "r");
         if (file) {
             server.sendHeader("Content-Type", "text/csv");
-            server.sendHeader("Content-Disposition", "attachment; filename=gps_track.csv");
+            server.sendHeader("Content-Disposition", "attachment; filename=gps_track_" + String(currentConfig.deviceName) + ".csv");
             server.streamFile(file, "text/csv");
             file.close();
         } else {
@@ -941,8 +964,9 @@ void handleDownloadGPSTrack() {
 }
 
 void handleDeleteGPSTrack() {
-    if (SD.remove("/gps_track.csv")) {
-        File file = SD.open("/gps_track.csv", FILE_WRITE);
+    String trackFilename = getTrackLogFilename();
+    if (LittleFS.remove(trackFilename)) {
+        File file = LittleFS.open(trackFilename, "w");
         if (file) {
             file.println("Date,Time,Latitude,Longitude,Satellites");
             file.close();
