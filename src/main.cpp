@@ -3,7 +3,6 @@
 #include <LittleFS.h>
 #include <Wire.h>
 #include <RTClib.h>
-#include <Adafruit_BMP085.h>
 #include <TinyGPSPlus.h>
 
 // Pin Definitions
@@ -11,27 +10,17 @@
 #define TXD2 17
 #define SERIAL_BUFFER_SIZE 100 // Reduced buffer size
 
-#define BUZZER_PIN 27  // Buzzer for GPS alerts
+#define BUZZER_PIN 27 // Buzzer for GPS alerts
 
-// Add circular buffer for pressure readings
+// Add circular buffer for flow readings
 #define PRESSURE_HISTORY_SIZE 10
 
-struct PressureHistory
-{
-    float readings[PRESSURE_HISTORY_SIZE];
-    int index = 0;
-    int count = 0;
-};
-
-PressureHistory pressureHistory;
-
 #define FLOW_SENSOR_PIN 14
-volatile uint16_t pulseCount = 0;
+volatile unsigned long pulseCount = 0;
 float flowRate = 0.0;
-const float calibrationFactor = 7.5; // Adjust based on sensor specs
+const float calibrationFactor = 4.5; // Adjust based on sensor specs
 
-int lastLogTime = 3000;
-
+unsigned long lastLogTime = 0; // Changed to unsigned long and initialized to 0
 struct FlowHistory
 {
     float readings[PRESSURE_HISTORY_SIZE];
@@ -40,15 +29,17 @@ struct FlowHistory
 };
 FlowHistory flowHistory;
 void logGPSDataFlow(float flow);
-float flowA, flowB, flowC = 0.00;
+// float flowA = 0.00, flowB = 0.00, flowC = 0.00;  // Initialize ALL variables!
+
+// Add variables to prevent duplicate logging
+float lastLoggedFlowRate = -1.0;
+float lastLoggedAverageFlow = -1.0;
 
 // Global Objects
 WebServer server(80);
 RTC_DS3231 rtc;
-Adafruit_BMP085 bmp;
 TinyGPSPlus gps;
 HardwareSerial neo6m(2);
-void checkPressureAndLog();
 void handlePressure();
 void handleTimeTemp();
 void saveConfig();
@@ -73,14 +64,13 @@ struct Config
 {
     char ssid[32] = "Aspol Tracker";
     char password[32] = "sulungresearch";
-    int deviceName = 1;                  // Changed to integer with default value 1
-    char currentSensor[10] = "BMP";      // Default to BMP
-    float pressureThreshold = 0.2;       // Default 0.2%
-    float flowThreshold = 20.0;          // Default 20%
-    uint32_t trackLogInterval = 300;     // Track log interval
+    int deviceName = 1;               // Changed to integer with default value 1
+    char currentSensor[10] = "YF401"; // Default to YF401 Flow Sensor
+    float flowThreshold = 20.0;       // Default 20%
+    uint32_t trackLogInterval = 300;  // Track log interval
 };
 
-void IRAM_ATTR pulseCounter()
+void IRAM_ATTR pulseISR()
 {
     pulseCount++;
 }
@@ -88,45 +78,21 @@ void IRAM_ATTR pulseCounter()
 Config currentConfig;
 bool littleFSInitialized = false;
 bool rtcInitialized = false;
-bool bmpInitialized = false;
 
 // Function to generate filenames based on device name
-String getFlowLogFilename() {
+String getFlowLogFilename()
+{
     return "/flow_log_" + String(currentConfig.deviceName) + ".csv";
 }
 
-String getTrackLogFilename() {
+String getTrackLogFilename()
+{
     return "/gps_track_" + String(currentConfig.deviceName) + ".csv";
-}
-
-// Function to add new pressure reading to history
-void addPressureReading(float pressure)
-{
-    pressureHistory.readings[pressureHistory.index] = pressure;
-    pressureHistory.index = (pressureHistory.index + 1) % PRESSURE_HISTORY_SIZE;
-    if (pressureHistory.count < PRESSURE_HISTORY_SIZE)
-    {
-        pressureHistory.count++;
-    }
-}
-
-// Function to calculate average pressure
-float calculateAveragePressure()
-{
-    if (pressureHistory.count == 0)
-        return 0;
-
-    float sum = 0;
-    for (int i = 0; i < pressureHistory.count; i++)
-    {
-        sum += pressureHistory.readings[i];
-    }
-    return sum / pressureHistory.count;
 }
 
 void loadConfig(); // Forward declaration
 
-// Serial logging function
+/// Serial logging function
 void serialPrintln(const char *message)
 {
     Serial.println(message);
@@ -162,25 +128,37 @@ void initRTC()
     }
 }
 
-void initBMP()
+// GPS initialization with proper startup sequence
+void initGPS()
 {
-    int retryCount = 0;
-    while (!bmp.begin() && retryCount < 5)
+    serialPrintln("Initializing GPS...");
+
+    // Initialize serial port for GPS
+    neo6m.begin(9600, SERIAL_8N1, RXD2, TXD2);
+
+    // Give GPS module time to boot up
+    serialPrintln("Waiting for GPS module to boot...");
+    delay(1000);
+
+    // Flush any existing data in the buffer
+    while (neo6m.available() > 0)
     {
-        serialPrintln("BMP180 not found, retrying...");
-        delay(500);
-        retryCount++;
+        neo6m.read();
     }
-    if (!bmp.begin())
+
+    serialPrintln("GPS serial initialized");
+
+    // Wait additional time for GPS to stabilize and start receiving satellite signals
+    serialPrintln("Waiting for GPS to acquire satellites...");
+    delay(2000);
+
+    // Clear any remaining data
+    while (neo6m.available() > 0)
     {
-        serialPrintln("BMP180 initialization failed");
-        bmpInitialized = false;
+        neo6m.read();
     }
-    else
-    {
-        bmpInitialized = true;
-        serialPrintln("BMP180 initialized successfully");
-    }
+
+    serialPrintln("GPS initialization complete");
 }
 
 void initLittleFS()
@@ -223,9 +201,9 @@ void loadConfig()
     // Read values with proper error checking
     String ssid = configFile.readStringUntil('\n');
     String password = configFile.readStringUntil('\n');
-    int deviceName = configFile.parseInt();              // Read as integer
+    int deviceName = configFile.parseInt(); // Read as integer
+    configFile.readStringUntil('\n');       // Read newline after deviceName
     String currentSensor = configFile.readStringUntil('\n');
-    float pressureThreshold = configFile.parseFloat();
     float flowThreshold = configFile.parseFloat();
     uint32_t trackLogInterval = configFile.parseInt();
 
@@ -240,16 +218,15 @@ void loadConfig()
 
     ssid.toCharArray(currentConfig.ssid, sizeof(currentConfig.ssid));
     password.toCharArray(currentConfig.password, sizeof(currentConfig.password));
-    if (deviceName > 0) currentConfig.deviceName = deviceName;  // Validate positive integer
+    if (deviceName > 0)
+        currentConfig.deviceName = deviceName; // Validate positive integer
     currentSensor.toCharArray(currentConfig.currentSensor, sizeof(currentConfig.currentSensor));
 
     if (trackLogInterval == 0)
         currentConfig.trackLogInterval = 300;
     else
         currentConfig.trackLogInterval = trackLogInterval;
-        
-    if (pressureThreshold > 0)
-        currentConfig.pressureThreshold = pressureThreshold;
+
     if (flowThreshold > 0)
         currentConfig.flowThreshold = flowThreshold;
 
@@ -268,9 +245,8 @@ void saveConfig()
 
     configFile.println(currentConfig.ssid);
     configFile.println(currentConfig.password);
-    configFile.println(currentConfig.deviceName);       // Save as integer
+    configFile.println(currentConfig.deviceName); // Save as integer
     configFile.println(currentConfig.currentSensor);
-    configFile.println(currentConfig.pressureThreshold);
     configFile.println(currentConfig.flowThreshold);
     configFile.println(currentConfig.trackLogInterval);
 
@@ -296,8 +272,10 @@ void logGPSTrackData()
     String trackFilename = getTrackLogFilename();
     bool newFile = !LittleFS.exists(trackFilename);
     File file = LittleFS.open(trackFilename, "a");
-    if (file) {
-        if (newFile) {
+    if (file)
+    {
+        if (newFile)
+        {
             file.println("Date,Time,Latitude,Longitude,Satellites");
         }
         file.printf("%02d/%02d/%04d,%02d:%02d:%02d,%.6f,%.6f,%d\n",
@@ -408,7 +386,6 @@ void handleConfig()
         // Handle sensor configuration
         server.arg("sensorType").toCharArray(currentConfig.currentSensor, sizeof(currentConfig.currentSensor));
 
-        currentConfig.pressureThreshold = server.arg("pressureThreshold").toFloat();
         currentConfig.flowThreshold = server.arg("flowThreshold").toFloat();
         currentConfig.trackLogInterval = server.arg("trackLogInterval").toInt();
 
@@ -419,10 +396,11 @@ void handleConfig()
             strncpy(currentConfig.password, server.arg("password").c_str(),
                     sizeof(currentConfig.password));
         }
-        
+
         // Handle device name as integer
         int newDeviceName = server.arg("deviceName").toInt();
-        if (newDeviceName > 0) {
+        if (newDeviceName > 0)
+        {
             currentConfig.deviceName = newDeviceName;
         }
 
@@ -572,7 +550,7 @@ void handleRoot()
     html += "document.addEventListener('DOMContentLoaded', function() {";
     html += "    updateData();";
     html += "    document.querySelector('[name=\"sensorType\"]').addEventListener('change', function() {";
-    html += "        document.getElementById('pressureRow').style.display = (this.value === 'BMP') ? 'table-row' : 'none';";
+    // html += "        document.getElementById('pressureRow').style.display = (this.value === 'BMP') ? 'table-row' : 'none';";
     html += "        document.getElementById('flowRow').style.display = (this.value === 'YF401') ? 'table-row' : 'none';";
     html += "    });";
     html += "});";
@@ -605,16 +583,6 @@ void handleRoot()
     else
     {
         html += "<tr><th>Time</th><td>RTC Not Initialized</td></tr>";
-    }
-
-    // Temperature Status
-    if (bmpInitialized)
-    {
-        html += "<tr><th>Temperature</th><td><span id='temperature'>Loading...</span></td></tr>";
-    }
-    else
-    {
-        html += "<tr><th>Temperature</th><td>BMP Not Initialized</td></tr>";
     }
 
     // GPS Status
@@ -660,25 +628,55 @@ void handleRoot()
     html += "<tr><td colspan='2'><input type='submit' value='Update DateTime'></td></tr></table>";
     html += "</form></div>";
 
+    // // Device Configuration Section
+    // html += "<div class='status-card'>";
+    // html += "<h2>Device Configuration</h2>";
+    // html += "<form method='POST' action='/config'><table>";
+    // html += "<tr><th>Sensor Type</th><td><select name='sensorType'>";
+    // // html += "<option value='BMP'" + String(strcmp(currentConfig.currentSensor, "BMP") == 0 ? " selected" : "") + ">BMP Pressure Sensor</option>";
+    // html += "<option value='YF401'" + String(strcmp(currentConfig.currentSensor, "YF401") == 0 ? " selected" : "") + ">YF-401 Flow Meter</option>";
+    // html += "</select></td></tr>";
+    // // html += "<tr id='pressureRow' style='display:" + String(strcmp(currentConfig.currentSensor, "BMP") == 0 ? "table-row" : "none") + ";'>";
+    // // html += "<th>Pressure Threshold (%)</th><td><input type='number' step='0.1' name='pressureThreshold' value='" + String(currentConfig.pressureThreshold) + "'></td></tr>";
+    // html += "<tr id='flowRow' style='display:" + String(strcmp(currentConfig.currentSensor, "YF401") == 0 ? "table-row" : "none") + ";'>";
+    // html += "<th>Flow Threshold (%)</th><td><input type='number' step='0.1' name='flowThreshold' value='" + String(currentConfig.flowThreshold) + "'></td></tr>";
+    // html += "<tr><th>SSID</th><td><input type='text' name='ssid' value='" + String(currentConfig.ssid) + "'></td></tr>";
+    // html += "<tr><th>Password</th><td><input type='password' name='password' placeholder='Enter new password'></td></tr>";
+    // html += "<tr><th>Device ID</th><td><input type='number' name='deviceName' value='" + String(currentConfig.deviceName) + "' min='1'></td></tr>";
+    // html += "<tr><th>Track Log Interval (sec)</th><td><input type='number' name='trackLogInterval' value='" + String(currentConfig.trackLogInterval) + "'></td></tr>";
+    // html += "<tr><td colspan='2'><input type='submit' value='Save Configuration'></td></tr></table>";
+    // html += "</form></div>";
+
+    // html += "</body></html>";
+
+    // server.send(200, "text/html", html);
+
     // Device Configuration Section
     html += "<div class='status-card'>";
     html += "<h2>Device Configuration</h2>";
     html += "<form method='POST' action='/config'><table>";
-    html += "<tr><th>Sensor Type</th><td><select name='sensorType'>";
-    html += "<option value='BMP'" + String(strcmp(currentConfig.currentSensor, "BMP") == 0 ? " selected" : "") + ">BMP Pressure Sensor</option>";
-    html += "<option value='YF401'" + String(strcmp(currentConfig.currentSensor, "YF401") == 0 ? " selected" : "") + ">YF-401 Flow Meter</option>";
-    html += "</select></td></tr>";
-    html += "<tr id='pressureRow' style='display:" + String(strcmp(currentConfig.currentSensor, "BMP") == 0 ? "table-row" : "none") + ";'>";
-    html += "<th>Pressure Threshold (%)</th><td><input type='number' step='0.1' name='pressureThreshold' value='" + String(currentConfig.pressureThreshold) + "'></td></tr>";
-    html += "<tr id='flowRow' style='display:" + String(strcmp(currentConfig.currentSensor, "YF401") == 0 ? "table-row" : "none") + ";'>";
+
+    // Sensor Type (default YF-401, tanpa pilihan)
+    html += "<tr><th>Sensor Type</th><td>YF-401 Flow Meter";
+    html += "<input type='hidden' name='sensorType' value='YF401'>";
+    html += "</td></tr>";
+
+    // Flow Threshold
+    html += "<tr id='flowRow'>";
     html += "<th>Flow Threshold (%)</th><td><input type='number' step='0.1' name='flowThreshold' value='" + String(currentConfig.flowThreshold) + "'></td></tr>";
+
+    // WiFi configuration
     html += "<tr><th>SSID</th><td><input type='text' name='ssid' value='" + String(currentConfig.ssid) + "'></td></tr>";
     html += "<tr><th>Password</th><td><input type='password' name='password' placeholder='Enter new password'></td></tr>";
+
+    // Device info
     html += "<tr><th>Device ID</th><td><input type='number' name='deviceName' value='" + String(currentConfig.deviceName) + "' min='1'></td></tr>";
     html += "<tr><th>Track Log Interval (sec)</th><td><input type='number' name='trackLogInterval' value='" + String(currentConfig.trackLogInterval) + "'></td></tr>";
-    html += "<tr><td colspan='2'><input type='submit' value='Save Configuration'></td></tr></table>";
-    html += "</form></div>";
 
+    // Submit
+    html += "<tr><td colspan='2'><input type='submit' value='Save Configuration'></td></tr>";
+
+    html += "</table></form></div>";
     html += "</body></html>";
 
     server.send(200, "text/html", html);
@@ -694,8 +692,10 @@ void logGPSData(float pressure)
 
     bool newFile = !LittleFS.exists(logFilename);
     File logFile = LittleFS.open(logFilename, "a");
-    if (logFile) {
-        if (newFile) {
+    if (logFile)
+    {
+        if (newFile)
+        {
             logFile.println("DateTime,Latitude,Longitude,Pressure");
         }
         char logEntry[100];
@@ -722,7 +722,7 @@ void processGPS()
     static unsigned long lastBuzzerToggle = 0;
     static bool buzzerState = false;
     static bool gpsWasLocked = false;
-    
+
     while (neo6m.available() > 0)
     {
         if (gps.encode(neo6m.read()))
@@ -735,25 +735,30 @@ void processGPS()
             }
         }
     }
-    
+
     // Check GPS lock status
     bool gpsCurrentlyLocked = gps.location.isValid() && gps.satellites.value() >= 3;
-    
+
     // If GPS status changed from locked to not locked, log it
-    if (gpsWasLocked && !gpsCurrentlyLocked) {
+    if (gpsWasLocked && !gpsCurrentlyLocked)
+    {
         serialPrintln("GPS lock lost");
-    } else if (!gpsWasLocked && gpsCurrentlyLocked) {
+    }
+    else if (!gpsWasLocked && gpsCurrentlyLocked)
+    {
         serialPrintln("GPS lock acquired");
         digitalWrite(BUZZER_PIN, LOW); // Turn off buzzer when lock is acquired
     }
-    
+
     // Update previous GPS status
     gpsWasLocked = gpsCurrentlyLocked;
-    
+
     // Beep the buzzer if no GPS lock or not enough satellites
-    if (!gpsCurrentlyLocked) {
+    if (!gpsCurrentlyLocked)
+    {
         // Toggle buzzer every 1 second for alert pattern
-        if (millis() - lastBuzzerToggle >= 1000) {
+        if (millis() - lastBuzzerToggle >= 1000)
+        {
             buzzerState = !buzzerState;
             digitalWrite(BUZZER_PIN, buzzerState);
             lastBuzzerToggle = millis();
@@ -767,9 +772,9 @@ void addFlowReading(float flow)
     flowHistory.index = (flowHistory.index + 1) % PRESSURE_HISTORY_SIZE;
     if (flowHistory.count < PRESSURE_HISTORY_SIZE)
         flowHistory.count++;
-    flowC = flowB;
-    flowB = flowA;
-    flowA = flow;
+    // flowC = flowB;
+    // flowB = flowA;
+    // flowA = flow;
 }
 
 float calculateAverageFlow()
@@ -787,32 +792,62 @@ void checkFlowAndLog()
     static unsigned long lastCheckTime = 0;
     unsigned long currentTime = millis();
     unsigned long timeDiff = currentTime - lastCheckTime;
-    unsigned long test1 = 100;
+    // unsigned long test1 = 100;
 
     // Add guard clause for time difference
     if (timeDiff == 0)
         return;
 
-    if (timeDiff >= 1000)
-    {
-        detachInterrupt(digitalPinToInterrupt(FLOW_SENSOR_PIN));
-        flowRate = (pulseCount / calibrationFactor) * (1000.0 / max(timeDiff, test1));
-        pulseCount = 0;
-        lastCheckTime = currentTime;
-        attachInterrupt(digitalPinToInterrupt(FLOW_SENSOR_PIN), pulseCounter, FALLING);
+    // if (timeDiff >= 1000)
+    // {
+    //     detachInterrupt(digitalPinToInterrupt(FLOW_SENSOR_PIN));
+    //     flowRate = (pulseCount / calibrationFactor) * (1000.0 / max(timeDiff, test1));
+    //     pulseCount = 0;
+    //     lastCheckTime = currentTime;
+    //     attachInterrupt(digitalPinToInterrupt(FLOW_SENSOR_PIN), pulseISR, FALLING);
 
-        addFlowReading(flowRate);
+    //     addFlowReading(flowRate);
+    // }
+
+    if (timeDiff >= 1000)
+    { // setiap 1 detik
+        // Ambil dan reset pulseCount secara atomic (tidak detach interrupt)
+        noInterrupts(); // atau portENTER_CRITICAL(&timerMux) di ESP32 untuk lebih aman
+        unsigned long pulses = pulseCount;
+        pulseCount = 0;
+        interrupts(); // atau portEXIT_CRITICAL(&timerMux)
+
+        // Hitung flowRate: (pulses / calibrationFactor) * (1000 / timeDiff)
+        // Pastikan calibrationFactor sesuai (pulses per liter atau sesuai rumusmu)
+        flowRate = (pulses / calibrationFactor) * (1000.0 / (float)max(timeDiff, (unsigned long)100));
+
+        lastCheckTime = currentTime;
+
+        addFlowReading(flowRate); // tetap simpan untuk average
     }
+
     float averageFlow = calculateAverageFlow();
     float threshold = averageFlow * (1.0 + (currentConfig.flowThreshold / 100.0));
 
-    if (flowRate > 12 && millis() - lastLogTime > 1500 && flowA <= flowB && flowB >= flowC)
+    if (flowRate > 7 && millis() - lastLogTime > 1000)
     {
-        lastLogTime = millis();
-        char msg[100];
-        snprintf(msg, sizeof(msg), "Flow rate: %.2f L/min (Avg: %.2f/T: %.2f)", flowRate, averageFlow, threshold);
-        serialPrintln(msg);
-        logGPSDataFlow(flowRate);
+        // Filter duplicate data - check if current values are different from last logged values
+        bool flowRateChanged = (fabs(flowRate - lastLoggedFlowRate) > 0.1);          // Tolerance 0.1 L/min
+        bool averageFlowChanged = (fabs(averageFlow - lastLoggedAverageFlow) > 0.1); // Tolerance 0.1 L/min
+
+        // Only log if either flow rate or average flow has changed significantly
+        if (flowRateChanged || averageFlowChanged || lastLoggedFlowRate == -1.0)
+        {
+            lastLogTime = millis();
+            char msg[100];
+            snprintf(msg, sizeof(msg), "Flow rate: %.2f L/min (Avg: %.2f/T: %.2f)", flowRate, averageFlow, threshold);
+            serialPrintln(msg);
+            logGPSDataFlow(flowRate);
+
+            // Update last logged values
+            lastLoggedFlowRate = flowRate;
+            lastLoggedAverageFlow = averageFlow;
+        }
     }
 }
 
@@ -820,7 +855,14 @@ void logGPSDataFlow(float flow)
 {
     if (!littleFSInitialized || !gps.location.isValid())
         return;
+
+    // Additional check to prevent logging duplicate flow values
+    static float lastFileLoggedFlow = -1.0;
+    if (fabs(flow - lastFileLoggedFlow) < 0.05) // Very small tolerance for file logging
+        return;
+
     DateTime now = rtc.now();
+
     String logFilename = getFlowLogFilename();
     File file = LittleFS.open(logFilename, "a");
     if (file)
@@ -830,6 +872,9 @@ void logGPSDataFlow(float flow)
                     now.hour(), now.minute(), now.second(),
                     gps.location.lat(), gps.location.lng(), flow);
         file.close();
+
+        // Update last logged flow value
+        lastFileLoggedFlow = flow;
     }
 }
 
@@ -839,15 +884,16 @@ void setup()
     delay(2000);
     serialPrintln("System starting...");
 
-    neo6m.begin(9600, SERIAL_8N1, RXD2, TXD2);
-    serialPrintln("GPS serial initialized");
+    // neo6m.begin(9600, SERIAL_8N1, RXD2, TXD2);
+    // serialPrintln("GPS serial initialized");
+
+    initGPS();
 
     initRTC();
-    initBMP();
     initLittleFS();
 
     pinMode(FLOW_SENSOR_PIN, INPUT_PULLUP);
-    attachInterrupt(digitalPinToInterrupt(FLOW_SENSOR_PIN), pulseCounter, FALLING);
+    attachInterrupt(digitalPinToInterrupt(FLOW_SENSOR_PIN), pulseISR, FALLING);
 
     setupWiFi();
     server.on("/", handleRoot);
@@ -866,148 +912,123 @@ void setup()
     serialPrintln("Web server started");
 
     pinMode(BUZZER_PIN, OUTPUT);
-    digitalWrite(BUZZER_PIN, LOW);  // Initialize buzzer as off
+    digitalWrite(BUZZER_PIN, LOW); // Initialize buzzer as off
 }
 
 // Add new handler for real-time pressure data
 void handlePressure()
 {
     String json;
-    if (strcmp(currentConfig.currentSensor, "BMP") == 0)
-    {
-        if (!bmpInitialized)
-        {
-            server.send(500, "application/json", "{\"error\":\"BMP sensor not initialized\"}");
-            return;
-        }
-        
-        float currentPressure = bmp.readPressure() / 100.0;
-        float averagePressure = calculateAveragePressure();
-        float threshold = averagePressure * (1 + currentConfig.pressureThreshold / 100.0);
-        
-        json = "{";
-        json += "\"current\":" + String(currentPressure, 2) + ",";
-        json += "\"average\":" + String(averagePressure, 2) + ",";
-        json += "\"threshold\":" + String(threshold, 2);
-        json += "}";
+    // Flow sensor handling
+    if (flowRate == INFINITY)
+    { // Handle potential invalid values
+        server.send(500, "application/json", "{\"error\":\"Invalid flow reading\"}");
+        return;
     }
-    else
-    {
-        // Flow sensor handling
-        if (flowRate == INFINITY)
-        { // Handle potential invalid values
-            server.send(500, "application/json", "{\"error\":\"Invalid flow reading\"}");
-            return;
-        }
-        
-        float averageFlow = calculateAverageFlow();
-        float threshold = averageFlow * (1.0 + (currentConfig.flowThreshold / 100.0));
-        
-        json = "{";
-        json += "\"current\":" + String(flowRate, 2) + ",";
-        json += "\"average\":" + String(averageFlow, 2) + ",";
-        json += "\"threshold\":" + String(threshold, 2);
-        json += "}";
-    }
+
+    float averageFlow = calculateAverageFlow();
+    float threshold = averageFlow * (1.0 + (currentConfig.flowThreshold / 100.0));
+
+    json = "{";
+    json += "\"current\":" + String(flowRate, 2) + ",";
+    json += "\"average\":" + String(averageFlow, 2) + ",";
+    json += "\"threshold\":" + String(threshold, 2);
+    json += "}";
     server.send(200, "application/json", json);
 }
 
 // Updated handlers to use device-specific filenames
-void handleDownloadGPSLog() {
+void handleDownloadGPSLog()
+{
     String logFilename = getFlowLogFilename();
-    if (LittleFS.exists(logFilename)) {
+    if (LittleFS.exists(logFilename))
+    {
         File file = LittleFS.open(logFilename, "r");
-        if (file) {
+        if (file)
+        {
             server.sendHeader("Content-Type", "text/csv");
             server.sendHeader("Content-Disposition", "attachment; filename=gps_log_" + String(currentConfig.deviceName) + ".csv");
             server.streamFile(file, "text/csv");
             file.close();
-        } else {
+        }
+        else
+        {
             server.send(500, "text/plain", "Error reading GPS log");
         }
-    } else {
+    }
+    else
+    {
         server.send(404, "text/plain", "GPS log not found");
     }
 }
 
-void handleDeleteGPSLog() {
+void handleDeleteGPSLog()
+{
     String logFilename = getFlowLogFilename();
-    if (LittleFS.remove(logFilename)) {
+    if (LittleFS.remove(logFilename))
+    {
         File file = LittleFS.open(logFilename, "w");
-        if (file) {
+        if (file)
+        {
             file.println("DateTime,Latitude,Longitude,Pressure");
             file.close();
             server.send(200, "text/plain", "GPS log reset successfully");
-        } else {
+        }
+        else
+        {
             server.send(500, "text/plain", "Error creating new GPS log");
         }
-    } else {
+    }
+    else
+    {
         server.send(500, "text/plain", "Failed to delete GPS log");
     }
 }
 
-void handleDownloadGPSTrack() {
+void handleDownloadGPSTrack()
+{
     String trackFilename = getTrackLogFilename();
-    if (LittleFS.exists(trackFilename)) {
+    if (LittleFS.exists(trackFilename))
+    {
         File file = LittleFS.open(trackFilename, "r");
-        if (file) {
+        if (file)
+        {
             server.sendHeader("Content-Type", "text/csv");
             server.sendHeader("Content-Disposition", "attachment; filename=gps_track_" + String(currentConfig.deviceName) + ".csv");
             server.streamFile(file, "text/csv");
             file.close();
-        } else {
+        }
+        else
+        {
             server.send(500, "text/plain", "Error reading track log");
         }
-    } else {
+    }
+    else
+    {
         server.send(404, "text/plain", "Track log not found");
     }
 }
 
-void handleDeleteGPSTrack() {
+void handleDeleteGPSTrack()
+{
     String trackFilename = getTrackLogFilename();
-    if (LittleFS.remove(trackFilename)) {
+    if (LittleFS.remove(trackFilename))
+    {
         File file = LittleFS.open(trackFilename, "w");
-        if (file) {
+        if (file)
+        {
             file.println("Date,Time,Latitude,Longitude,Satellites");
             file.close();
             server.send(200, "text/plain", "Track log reset successfully");
-        } else {
+        }
+        else
+        {
             server.send(500, "text/plain", "Error creating new track log");
         }
-    } else {
+    }
+    else
+    {
         server.send(500, "text/plain", "Failed to delete track log");
-    }
-}
-
-void checkPressureAndLog()
-{
-    if (!bmpInitialized)
-    {
-        serialPrintln("BMP sensor not initialized");
-        return;
-    }
-
-    float rawPressure = bmp.readPressure();
-    if (rawPressure <= 0)
-    {
-        serialPrintln("Invalid pressure reading");
-        return;
-    }
-
-    float pressure = rawPressure / 100.0;
-    addPressureReading(pressure);
-
-    float averagePressure = calculateAveragePressure();
-    float thresholdLevel = averagePressure * (1 + currentConfig.pressureThreshold / 100.0);
-
-    if (pressure > thresholdLevel)
-    {
-        char message[100];
-        snprintf(message, sizeof(message),
-                 "Pressure threshold exceeded: %.2f hPa (Avg: %.2f, Threshold: %.2f)",
-                 pressure, averagePressure, thresholdLevel);
-        serialPrintln(message);
-        logGPSData(pressure);
     }
 }
 
@@ -1017,21 +1038,14 @@ void handleTimeTemp()
     {
         DateTime now = rtc.now();
         String json = "{";
-        json += "\"time\":\"" + String(now.timestamp(DateTime::TIMESTAMP_TIME)) + "\",";
-        float temperature = 0.00;
-        if (bmpInitialized)
-        {
-            temperature = bmp.readTemperature();
-        }
-        json += "\"temperature\":" + String(temperature, 2);
-
+        json += "\"time\":\"" + String(now.timestamp(DateTime::TIMESTAMP_TIME)) + "\"";
         json += "}";
 
         server.send(200, "application/json", json);
     }
     else
     {
-        server.send(500, "application/json", "{\"error\":\"RTC and BMP not initialized\"}");
+        server.send(500, "application/json", "{\"error\":\"RTC not initialized\"}");
     }
 }
 
@@ -1050,31 +1064,13 @@ void loop()
     server.handleClient();
     processGPS();
 
-    if (strcmp(currentConfig.currentSensor, "BMP") == 0)
-    {
-        if (bmpInitialized)
-            checkPressureAndLog();
-    }
-    else
-    {
-        checkFlowAndLog();
-    }
+    checkFlowAndLog();
 
     // Periodic status update
     unsigned long currentMillis = millis();
     if (currentMillis - lastStatusUpdate >= STATUS_UPDATE_INTERVAL)
     {
         lastStatusUpdate = currentMillis;
-
-        if (bmpInitialized)
-        {
-            char statusMsg[80];
-            float temperature = bmp.readTemperature();
-            float pressure = bmp.readPressure() / 100.0;
-            snprintf(statusMsg, sizeof(statusMsg), "Status - Temp: %.1f°C, Pressure: %.1f hPa",
-                     temperature, pressure);
-            serialPrintln(statusMsg);
-        }
 
         if (gps.location.isValid())
         {
